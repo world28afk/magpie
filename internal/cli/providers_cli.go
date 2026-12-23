@@ -3,6 +3,7 @@ package cli
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -511,9 +512,81 @@ func presets() error {
 	return nil
 }
 
-// models: `magpie models [<agent>]` — the catalog every agent sees, or the
-// one agent is shown and what is kept from it
+// modelJSON is one row of `magpie models --json`: a model as the catalog
+// carries it (or one a provider lists without exposing it), the provider it
+// belongs to, and whether the chosen catalog lists it.
+type modelJSON struct {
+	provider.Entry
+	Provider string `json:"provider"`
+	Exposed  bool   `json:"exposed"`
+}
+
+// modelsJSONRows builds `magpie models --json`'s rows without the text
+// output's "… N more" cuts: entries are listed (exposed), hidden are kept
+// from the agent, and the models a provider lists but doesn't expose are
+// rows with exposed=false too, so plugins can pick from all of them.
+func modelsJSONRows(entries, hidden []provider.Entry) []modelJSON {
+	rows := make([]modelJSON, 0, len(entries)+len(hidden))
+	seen := make(map[string]bool, len(entries)+len(hidden))
+	add := func(e provider.Entry, exposed bool) {
+		if e.ID == "" || seen[e.ID] {
+			return
+		}
+		seen[e.ID] = true
+		prov := ""
+		if e.Provider != nil {
+			prov = e.Provider.ID
+			if e.Group != "" {
+				prov = provider.GroupPrefix
+			}
+		}
+		rows = append(rows, modelJSON{Entry: e, Provider: prov, Exposed: exposed})
+	}
+	for _, e := range entries {
+		add(e, true)
+	}
+	for _, e := range hidden {
+		add(e, false)
+	}
+	for _, p := range provider.All() {
+		if !p.On() || p.Unlisted || p.ServesNone() {
+			continue
+		}
+		ids, _ := notExposed(p)
+		if len(ids) == 0 {
+			continue
+		}
+		byID := make(map[string]catalog.Model, len(p.Available()))
+		for _, m := range p.Available() {
+			byID[m.ID] = m
+		}
+		ms := make([]catalog.Model, 0, len(ids))
+		for _, id := range ids {
+			if m, ok := byID[id]; ok {
+				ms = append(ms, m)
+			}
+		}
+		for _, e := range provider.EntriesOf(p, ms) {
+			add(e, false)
+		}
+	}
+	return rows
+}
+
+// models: `magpie models [--json] [<agent>]` — the catalog every agent sees,
+// or the one agent is shown and what is kept from it. --json prints every
+// row as JSON, including the unexposed models the text output shortens.
 func models(args []string) error {
+	asJSON := false
+	rest := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "--json" {
+			asJSON = true
+			continue
+		}
+		rest = append(rest, a)
+	}
+	args = rest
 	entries := provider.Catalog()
 	bad := provider.FileError() // as in providers: said, not "no models yet"
 	var hidden []provider.Entry
@@ -531,6 +604,18 @@ func models(args []string) error {
 		agentID = a.ID
 		v1 = a.V1(advertisedURL()) // the address magpie writes it (#10853)
 		entries, hidden = provider.CatalogFor(agentID)
+	}
+	if asJSON {
+		rows := modelsJSONRows(entries, hidden)
+		if len(rows) == 0 && bad != nil {
+			return bad
+		}
+		b, err := json.MarshalIndent(rows, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(b))
+		return bad
 	}
 	if _, only := provider.PickedModels(agentID); len(entries) == 0 && agentID != "" && only {
 		fmt.Println(amber.Render("!"), agentID, "is shown none of them: it is shown only the models picked for it, and none is", muted.Render("· tick some in its list on the Agents page, or magpie visible "+agentID+" --show-new"))

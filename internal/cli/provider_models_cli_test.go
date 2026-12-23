@@ -1,6 +1,10 @@
 package cli
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -246,6 +250,112 @@ func TestModelsSayWhatIsNotExposed(t *testing.T) {
 	}
 	if out, _ := stdoutOf(t, func() error { return models(nil) }); strings.Contains(out, "not exposed") {
 		t.Errorf("with every model exposed, models said %q", out)
+	}
+}
+
+// decodedModelJSON is the fields of `magpie models --json`'s rows a reader
+// needs: the row is a provider.Entry, with provider and exposed added.
+type decodedModelJSON struct {
+	ID       string   `json:"id"`
+	Model    string   `json:"model"`
+	Name     string   `json:"name"`
+	Efforts  []string `json:"efforts"`
+	Provider string   `json:"provider"`
+	Exposed  bool     `json:"exposed"`
+}
+
+// `magpie models --json` gives every model, including all of a provider's
+// unexposed ones: the text output shortens those to "… N more" (a plugin
+// reading that text lost every model past the cut), and each row carries the
+// model's name, reasoning levels, provider and exposed flag.
+func TestModelsJSONListsEveryUnexposedModel(t *testing.T) {
+	groupsHome(t)
+	catalog.Changed = nil
+	if err := provider.Save(provider.Provider{ID: "og", Name: "OG", Key: "k", Chat: "http://127.0.0.1:1/v1",
+		Models: []string{"m1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(catalog.LivePath("og")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	listed := []string{`{"ID":"m1","Name":"M1","Efforts":["low"]}`}
+	for i := 1; i <= 10; i++ {
+		listed = append(listed, fmt.Sprintf(`{"ID":"hidden-%d","Name":"Hidden %d","Efforts":["low","high"]}`, i, i))
+	}
+	if err := os.WriteFile(catalog.LivePath("og"), []byte(`{"models":[`+strings.Join(listed, ",")+`]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	catalog.Reset()
+	t.Cleanup(catalog.Reset)
+
+	// The text output still shortens the ten unexposed models.
+	text, err := stdoutOf(t, func() error { return models(nil) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(text, "… 4 more") || strings.Contains(text, "hidden-10") {
+		t.Fatalf("text output = %q; want the unexposed list shortened with hidden-10 left out", text)
+	}
+
+	out, err := stdoutOf(t, func() error { return models([]string{"--json"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []decodedModelJSON
+	if err := json.Unmarshal([]byte(out), &rows); err != nil {
+		t.Fatalf("--json is not a JSON array: %v\n%s", err, out)
+	}
+	byID := make(map[string]decodedModelJSON, len(rows))
+	for _, row := range rows {
+		byID[row.ID] = row
+	}
+	exposed, ok := byID["og/m1"]
+	if !ok || !exposed.Exposed || exposed.Provider != "og" || exposed.Name != "M1" || !slices.Equal(exposed.Efforts, []string{"low"}) {
+		t.Errorf("og/m1 row = %+v (present %v); want exposed og, name M1, levels low", exposed, ok)
+	}
+	for i := 1; i <= 10; i++ {
+		id := fmt.Sprintf("og/hidden-%d", i)
+		row, ok := byID[id]
+		if !ok {
+			t.Errorf("--json has no row for %s; rows: %s", id, strings.Join(slices.Collect(maps.Keys(byID)), ", "))
+			continue
+		}
+		if row.Exposed || row.Provider != "og" || row.Model != fmt.Sprintf("hidden-%d", i) ||
+			row.Name != fmt.Sprintf("Hidden %d", i) || !slices.Equal(row.Efforts, []string{"low", "high"}) {
+			t.Errorf("%s row = %+v; want unexposed og model with its name and levels", id, row)
+		}
+	}
+	if strings.Contains(out, "more") || strings.Contains(out, "…") {
+		t.Errorf("--json truncated the list: %s", out)
+	}
+}
+
+// --json with no models at all is still one JSON document, and a bad
+// catalog file is still an error rather than an empty list.
+func TestModelsJSONEmptyAndUnreadableCatalog(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("DSH_HOME", "")
+	catalog.Changed = nil
+	out, err := stdoutOf(t, func() error { return models([]string{"--json"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []decodedModelJSON
+	if err := json.Unmarshal([]byte(out), &rows); err != nil || len(rows) != 0 {
+		t.Fatalf("--json with no models = %q (%v); want []", out, err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(provider.Path()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(provider.Path(), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := stdoutOf(t, func() error { return models([]string{"--json"}) }); !errors.Is(err, provider.ErrUnreadable) || out != "" {
+		t.Fatalf("--json with an unreadable catalog returned %q, %v; want an empty output and ErrUnreadable", out, err)
 	}
 }
 

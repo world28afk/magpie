@@ -128,7 +128,8 @@ const usage = `magpie — one place to pick every agent's model
   magpie provider key|models|test|rm <id>
   magpie provider fallback <id> <provider/model>…   use these when it's out of quota or down
   magpie import [-y] <link>       add the provider a magpie://import?… link describes
-  magpie models [<agent>]         every model agents can pick, as provider/model; an agent's, and why others aren't
+  magpie models [--json] [<agent>] every model agents can pick, as provider/model; an agent's, and why others aren't;
+                                  --json lists the unexposed ones too, with exposed=false, and nothing truncated
   magpie model name <provider/model> <name>|--reset       the name a model goes by, everywhere
   magpie model efforts <provider/model> <l>,<l>|--reset   the reasoning levels a model offers (magpie model help)
   magpie model api <provider/model> chat|responses|anthropic|gemini|auto   the API a model is asked on
